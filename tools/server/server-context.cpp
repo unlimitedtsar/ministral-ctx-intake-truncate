@@ -2187,13 +2187,56 @@ private:
                             }
                         } else {
                             if (slot.task->n_tokens() >= slot.n_ctx) {
-                                send_error(slot,
-                                           string_format("request (%d tokens) exceeds the available context size (%d "
-                                                         "tokens), try increasing it",
-                                                         slot.task->n_tokens(), slot.n_ctx),
-                                           ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-                                slot.release();
-                                continue;
+                                if (!params_base.ctx_shift) {
+                                    send_error(slot,
+                                               string_format("request (%d tokens) exceeds the available context size (%d "
+                                                             "tokens), try increasing it",
+                                                             slot.task->n_tokens(), slot.n_ctx),
+                                               ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                    slot.release();
+                                    continue;
+                                }
+
+                                if (input_tokens.has_mtmd) {
+                                    send_error(slot,
+                                               "the request exceeds the available context size, and prompt "
+                                               "truncation is not supported for multimodal input",
+                                               ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                    slot.release();
+                                    continue;
+                                }
+
+                                // restore legacy intake-time prompt truncation (removed upstream in
+                                // d00cbea63 "server : host-memory prompt caching") so that --context-shift
+                                // also covers an oversized incoming prompt, not only generation-time overflow.
+                                // keep the first n_keep tokens (system/rules) + the most recent tail,
+                                // discard a block from the middle - same scheme as the generation-time shift.
+                                int n_keep_local = slot.task->params.n_keep < 0 ? slot.task->n_tokens() : slot.task->params.n_keep;
+                                if (add_bos_token) {
+                                    n_keep_local += 1;
+                                }
+                                n_keep_local = std::min(slot.n_ctx - 4, n_keep_local);
+
+                                const int n_left_local    = slot.n_ctx - n_keep_local;
+                                const int n_block_size    = std::max(1, n_left_local / 2);
+                                const int erased_blocks   = (slot.task->n_tokens() - n_keep_local - n_block_size) / n_block_size;
+                                const int n_discard_local = std::max(0, erased_blocks) * n_block_size;
+
+                                llama_tokens new_tokens = input_tokens.get_text_tokens(); // copy
+                                new_tokens.erase(
+                                    new_tokens.begin() + n_keep_local,
+                                    new_tokens.begin() + n_keep_local + n_discard_local);
+
+                                auto & mutable_tokens = const_cast<server_tokens &>(slot.task->tokens);
+                                mutable_tokens.clear();
+                                mutable_tokens.insert(new_tokens);
+
+                                slot.truncated = true;
+
+                                SLT_WRN(slot, "input prompt truncated at intake, n_keep = %d, n_discard = %d, new n_tokens = %d\n",
+                                        n_keep_local, n_discard_local, slot.task->n_tokens());
+
+                                GGML_ASSERT(slot.task->n_tokens() < slot.n_ctx);
                             }
 
                             if (slot.task->params.cache_prompt) {
